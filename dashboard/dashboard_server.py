@@ -895,6 +895,7 @@ DOC_CATALOG = [
     {"path": "docs/INSTALL.md", "title": "Install & Setup", "category": "Getting started", "description": "Installation details and environment setup."},
     {"path": "docs/TRAINING_COMPUTE.md", "title": "Training Compute", "category": "Training & compute", "description": "Why training runs on GPU/CPU machines, not Vercel; recommended runtimes."},
     {"path": "docs/COLAB_CLI.md", "title": "Google Colab CLI", "category": "Training & compute", "description": "Provision a Colab GPU runtime with the official Colab CLI and sync artifacts back."},
+    {"path": "docs/GPU_TRAINING_GUIDE.md", "title": "GPU Training Guide", "category": "Training & compute", "description": "How to connect a local/Colab/remote NVIDIA GPU, configure env sync, run training, and verify dashboard updates."},
     {"path": "docs/FLOOD_DETECTION_SPEC.md", "title": "Flood Detection Spec", "category": "Training & compute", "description": "Target feature-detection/flood-impact workflow and how this repo maps to it."},
     {"path": "docs/RESEARCH_NOTES.md", "title": "Research Notes", "category": "Training & compute", "description": "Model and experiment notes."},
     {"path": "docs/VERCEL_DEPLOYMENT.md", "title": "Vercel Deployment", "category": "Deployment & operations", "description": "How the dashboard is deployed on Vercel and its serving-only limits."},
@@ -1073,6 +1074,35 @@ async def dispatch_training(request: Request):
             "preset": preset,
             "message": f"Dispatch webhook call failed: {e}",
             "command": command,
+        }, status_code=502)
+
+
+@app.get("/api/worker/status")
+async def worker_status():
+    """Check if the local training worker is reachable.
+
+    The dashboard polls this to show "worker online / offline" in the
+    Training tab. Requires WORKER_PUBLIC_URL to be set in Vercel env
+    (e.g. https://abcd1234.ngrok.io — the public URL of the local worker).
+    """
+    worker_url = os.environ.get("WORKER_PUBLIC_URL")
+    if not worker_url:
+        return JSONResponse({
+            "online": False,
+            "reason": "WORKER_PUBLIC_URL not set in Vercel project env. "
+                      "Start the worker locally (geoformer worker), expose it "
+                      "(ngrok http 8765), then set WORKER_PUBLIC_URL.",
+        })
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"{worker_url.rstrip('/')}/health")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+        return {"online": True, "worker": data}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({
+            "online": False,
+            "reason": f"could not reach worker at {worker_url}: {e}",
         }, status_code=502)
 
 
