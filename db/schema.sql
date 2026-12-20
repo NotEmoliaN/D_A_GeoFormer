@@ -97,3 +97,31 @@ CREATE TABLE IF NOT EXISTS dataset_tiles (
     added_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (aoi, tile_id)
 );
+
+-- Summary index of training log CSV files for dashboard comparison.
+CREATE TABLE IF NOT EXISTS training_log_summaries (
+    id                  SERIAL PRIMARY KEY,
+    log_name            TEXT UNIQUE NOT NULL,
+    source_path         TEXT,
+    run_name            TEXT,
+    model_type          TEXT,
+    epochs              INTEGER NOT NULL DEFAULT 0,
+    best_val_loss       DOUBLE PRECISION,
+    best_min_f1         DOUBLE PRECISION,
+    best_mean_f1        DOUBLE PRECISION,
+    best_building_f1    DOUBLE PRECISION,
+    best_road_f1        DOUBLE PRECISION,
+    best_flooded_f1     DOUBLE PRECISION,
+    latest_epoch        INTEGER,
+    latest_val_loss     DOUBLE PRECISION,
+    latest_building_f1  DOUBLE PRECISION,
+    latest_road_f1      DOUBLE PRECISION,
+    latest_flooded_f1   DOUBLE PRECISION,
+    latest_min_f1       DOUBLE PRECISION,
+    is_newest           BOOLEAN NOT NULL DEFAULT false,
+    is_best             BOOLEAN NOT NULL DEFAULT false,
+    file_mtime          TIMESTAMPTZ,
+    synced_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_training_log_summaries_synced_at ON training_log_summaries(synced_at DESC);

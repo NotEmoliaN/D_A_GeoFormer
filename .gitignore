@@ -35,3 +35,12 @@ dashboard/sample_uploads/
 # Generated outputs (never commit)
 *.png
 flood_alerts.log
+
+# Local worker/tunnel runtime files
+worker.pid
+worker.out.log
+worker.err.log
+cloudflared.pid
+cloudflared.out.log
+cloudflared.err.log
+.env.local

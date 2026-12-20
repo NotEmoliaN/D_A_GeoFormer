@@ -1,21 +1,24 @@
 @echo off
 REM Start local geoformer worker for dashboard-controlled training.
-REM Requires: .env with DATABASE_URL/BLOB_READ_WRITE_TOKEN, .venv312 installed.
-REM Usage:
-REM   set GEOFORMER_WORKER_TOKEN=<secret>
-REM   start_worker.bat [port]
+REM Reads GEOFORMER_WORKER_TOKEN from .env/.env.local if not already set.
+REM Usage: start_worker.bat [port]
 
+setlocal
 set PORT=%1
 if "%PORT%"=="" set PORT=8765
 
-if "%GEOFORMER_WORKER_TOKEN%"=="" (
-  echo ERROR: GEOFORMER_WORKER_TOKEN is not set.
-  echo Example: set GEOFORMER_WORKER_TOKEN=your-random-secret
+if not exist "%~dp0.venv312\Scripts\python.exe" (
+  echo ERROR: .venv312 Python not found.
   exit /b 1
 )
 
-if not exist "%~dp0.venv312\Scripts\python.exe" (
-  echo ERROR: .venv312 Python not found.
+if "%GEOFORMER_WORKER_TOKEN%"=="" (
+  for /f "usebackq delims=" %%T in (`"%~dp0.venv312\Scripts\python.exe" -c "from db.env import get_env; print(get_env('GEOFORMER_WORKER_TOKEN') or '')"`) do set GEOFORMER_WORKER_TOKEN=%%T
+)
+
+if "%GEOFORMER_WORKER_TOKEN%"=="" (
+  echo ERROR: GEOFORMER_WORKER_TOKEN is not set.
+  echo Add GEOFORMER_WORKER_TOKEN to .env or set it in this shell.
   exit /b 1
 )
 

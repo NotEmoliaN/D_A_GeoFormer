@@ -283,9 +283,13 @@ class SpaceNet8Dataset(Dataset):
     """
 
     def __init__(self, data_dir: str, image_size: int = 256, augment: bool = False,
-                 copy_paste_prob: float = 0.0, mosaic_prob: float = 0.0):
+                 copy_paste_prob: float = 0.0, mosaic_prob: float = 0.0,
+                 max_tiles: int = 0, cache: bool = True):
         self.data_dir = Path(data_dir)
         self.image_size = image_size
+        self.max_tiles = int(max_tiles or 0)
+        self.cache = bool(cache)
+        self._cache: dict[int, tuple] = {}
         # Default False -- exact prior behavior for existing callers/tests.
         # Only meant to be True for a TRAIN split; a validation set must
         # keep seeing tiles in their one real orientation so held-out
@@ -311,6 +315,8 @@ class SpaceNet8Dataset(Dataset):
             )
         with open(index_path) as f:
             self.entries = json.load(f)
+        if self.max_tiles and self.max_tiles > 0:
+            self.entries = self.entries[: self.max_tiles]
         # Precomputed once, only when actually needed -- reading every
         # mask's array at init is real I/O this loader otherwise never
         # does eagerly, so it's skipped entirely when copy-paste is off

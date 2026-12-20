@@ -1,35 +1,30 @@
-"""
-geoformer.worker — Local training worker for dashboard-driven control.
+﻿"""Local training worker for dashboard-driven control.
 
 Runs on your GPU/CPU machine (the RTX 3060 box) and exposes webhooks that
 the Vercel dashboard calls. When you click "Start training" in the dashboard,
-it POSTs here; the worker runs ``geoformer train`` (or data/sync/samples)
-locally using your .venv312 environment, then syncs artifacts to Neon + Blob.
+it POSTs here; the worker runs ``python -m geoformer ...`` locally using your
+.venv312 environment.
 
 Two operating modes:
 
   *webhook* (default)
       The dashboard's ``/api/training/dispatch`` POSTs to this worker's
       ``/webhook/train`` endpoint. Requires the worker to be reachable from
-      the internet (e.g. ngrok, Cloudflare Tunnel, or port forwarding).
+      the internet (e.g. Cloudflare Tunnel or ngrok).
 
   *poll* (fallback, works behind NAT)
-      The worker polls the dashboard's ``/api/training/options`` and a new
-      ``/api/training/pending`` endpoint for queued tasks. No inbound
-      firewall rules needed.
+      The worker polls the dashboard for queued tasks. No inbound firewall
+      rules needed.
 
 Run:
     .venv312\\Scripts\\python.exe -m geoformer worker --mode webhook --port 8765
-    .venv312\\Scripts\\python.exe -m geoformer worker --mode poll --interval 30
 
-Environment variables:
+Environment variables (or .env/.env.local values):
     GEOFORMER_WORKER_TOKEN    -- secret token the dashboard sends; worker
-                                 verifies it on every webhook (optional but
-                                 recommended when exposed to the internet)
-    GEOFORMER_PYTHON          -- path to the python used to run geoformer
-                                 (default: .venv312\\Scripts\\python.exe)
-    GEOFORMER_REPO_DIR        -- repo root (default: cwd of this file's
-                                 parent.parent → D:\\Thesis\\D_A_GeoFormer)
+                                 verifies it on every webhook (recommended)
+    GEOFORMER_PYTHON          -- python executable used to run geoformer
+                                 (default: current interpreter / .venv312 python)
+    GEOFORMER_REPO_DIR        -- repo root (default: this repo)
     DASHBOARD_URL             -- dashboard to poll in poll mode
                                  (default: https://geoformer.vercel.app)
 """
@@ -37,7 +32,6 @@ Environment variables:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import os
@@ -45,7 +39,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,27 +50,47 @@ import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from db.env import get_env
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
 BASE_DIR = Path(os.environ.get("GEOFORMER_REPO_DIR", Path(__file__).resolve().parent.parent))
 DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "https://geoformer.vercel.app").rstrip("/")
-WORKER_TOKEN = os.environ.get("GEOFORMER_WORKER_TOKEN", "")
+WORKER_TOKEN = get_env("GEOFORMER_WORKER_TOKEN", "") or ""
 WORKER_PYTHON = os.environ.get(
     "GEOFORMER_PYTHON",
     str(BASE_DIR / ".venv312" / "Scripts" / "python.exe"),
 )
-GEOFORMER_CMD = str(BASE_DIR / ".venv312" / "Scripts" / "geoformer.exe")
+# Prefer the active interpreter when it exists; this keeps `python -m geoformer worker`
+# working even if GEOFORMER_PYTHON is not set.
+if not Path(WORKER_PYTHON).exists() and Path(sys.executable).exists():
+    WORKER_PYTHON = sys.executable
 
 WORKER_PORT = int(os.environ.get("GEOFORMER_WORKER_PORT", "8765"))
 WORKER_HOST = os.environ.get("GEOFORMER_WORKER_HOST", "0.0.0.0")
 POLL_INTERVAL = float(os.environ.get("GEOFORMER_POLL_INTERVAL", "30"))
 
 
+def _geoformer_cmd() -> list[str]:
+    """Run geoformer via the configured Python interpreter."""
+    return [WORKER_PYTHON, "-m", "geoformer"]
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch  # type: ignore
+
+        return bool(torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Job model
 # ---------------------------------------------------------------------------
+
 
 class JobStatus(str, Enum):
     QUEUED = "queued"
@@ -160,10 +173,9 @@ class JobQueue:
         return None
 
     def _run_job(self, job: Job) -> None:
-        cmd = [GEOFORMER_CMD, job.command, *job.args]
+        cmd = [*_geoformer_cmd(), job.command, *job.args]
         env = dict(os.environ)
-        # Force the worker's python env for geoformer
-        env["PATH"] = str(Path(GEOFORMER_CMD).parent) + os.pathsep + env.get("PATH", "")
+        env.setdefault("PYTHONUTF8", "1")
 
         print(f"[worker] [{job.id}] Running: {' '.join(cmd)}", flush=True)
 
@@ -189,6 +201,18 @@ class JobQueue:
             job.finished_at = datetime.now(timezone.utc).isoformat()
             job.status = JobStatus.COMPLETED if proc.returncode == 0 else JobStatus.FAILED
             print(f"[worker] [{job.id}] finished rc={proc.returncode}", flush=True)
+
+            # Best-effort post-training sync so dashboard-triggered runs publish
+            # checkpoints/logs without a second manual click.
+            should_sync = (
+                job.status == JobStatus.COMPLETED
+                and job.command in {"train", "up"}
+                and job.preset != "smoke"
+                and not bool(getattr(job, "no_sync", False))
+                and "--no-sync" not in job.args
+            )
+            if should_sync:
+                self._run_post_sync(job, env)
         except Exception as exc:  # noqa: BLE001
             job.returncode = -1
             job.stderr = str(exc)
@@ -199,6 +223,31 @@ class JobQueue:
             with self._lock:
                 if self._current is job:
                     self._current = None
+
+    def _run_post_sync(self, job: Job, env: dict[str, str]) -> None:
+        sync_cmd = [*_geoformer_cmd(), "sync"]
+        print(f"[worker] [{job.id}] post-run sync: {' '.join(sync_cmd)}", flush=True)
+        try:
+            proc = subprocess.run(
+                sync_cmd,
+                cwd=str(BASE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+            tail = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            if tail.strip():
+                job.stdout = (job.stdout + "\n[post-sync]\n" + tail)[-200000:]
+            if proc.returncode != 0:
+                # Don't fail the training job; surface sync failure in output.
+                job.stdout = (job.stdout + f"\n[post-sync] failed rc={proc.returncode}\n")[-200000:]
+                print(f"[worker] [{job.id}] post-run sync failed rc={proc.returncode}", flush=True)
+            else:
+                print(f"[worker] [{job.id}] post-run sync complete", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            job.stdout = (job.stdout + f"\n[post-sync] error: {exc}\n")[-200000:]
+            print(f"[worker] [{job.id}] post-run sync error: {exc}", flush=True)
 
     def cancel(self, job_id: str) -> bool:
         with self._lock:
@@ -230,13 +279,13 @@ QUEUE = JobQueue()
 # Poll-mode: fetch pending tasks from dashboard
 # ---------------------------------------------------------------------------
 
+
 async def _fetch_dashboard_pending() -> list[dict[str, Any]]:
     """Ask the dashboard for pending training tasks.
 
     The dashboard doesn't have a dedicated pending-tasks endpoint yet, so we
     synthesize one by checking /api/training/options and comparing run counts.
-    For now this returns [] — the webhook is the primary path. Poll mode is a
-    stub ready for when the dashboard gains a task queue.
+    For now this returns [] - the webhook is the primary path.
     """
     import urllib.request
 
@@ -244,7 +293,6 @@ async def _fetch_dashboard_pending() -> list[dict[str, Any]]:
         req = urllib.request.Request(f"{DASHBOARD_URL}/api/training/options")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode())
-        # If dispatch is configured, the dashboard expects webhook, not poll.
         if data.get("dispatch_configured"):
             return []
     except Exception:  # noqa: BLE001
@@ -277,13 +325,19 @@ app = FastAPI(title="geoformer-worker", version="0.1.0")
 
 
 def _verify_token(request: Request) -> None:
-    if not WORKER_TOKEN:
+    token_expected = get_env("GEOFORMER_WORKER_TOKEN", "") or WORKER_TOKEN
+    if not token_expected:
         return  # token not required
     auth = request.headers.get("authorization", "")
-    if not auth.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="missing bearer token")
-    token = auth[7:]
-    if not hmac.compare_digest(token, WORKER_TOKEN):
+    token = ""
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    # Also accept the dashboard's header name.
+    if not token:
+        token = (request.headers.get("x-geoformer-token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="missing worker token")
+    if not hmac.compare_digest(token, token_expected):
         raise HTTPException(status_code=401, detail="invalid token")
 
 
@@ -295,28 +349,16 @@ async def health():
         "python": WORKER_PYTHON,
         "repo": str(BASE_DIR),
         "cuda": _cuda_available(),
+        "token_auth": bool(WORKER_TOKEN),
         "jobs": len(QUEUE.list()),
         "current": QUEUE._current.id if QUEUE._current else None,
     }
-
-
-def _cuda_available() -> bool:
-    try:
-        import torch  # type: ignore
-
-        return torch.cuda.is_available()
-    except Exception:  # noqa: BLE001
-        return False
 
 
 @app.post("/webhook/train")
 async def webhook_train(request: Request, x_geoformer_token: Optional[str] = Header(None)):
     """Webhook endpoint called by the Vercel dashboard's /api/training/dispatch."""
     _verify_token(request)
-    # Also accept the dashboard's own token header if set
-    if WORKER_TOKEN and x_geoformer_token and not hmac.compare_digest(x_geoformer_token, WORKER_TOKEN):
-        raise HTTPException(status_code=401, detail="invalid x-geoformer-token")
-
     try:
         payload = await request.json()
     except Exception:  # noqa: BLE001
@@ -327,10 +369,10 @@ async def webhook_train(request: Request, x_geoformer_token: Optional[str] = Hea
         preset = "gpu"
     note = str(payload.get("note", ""))[:500]
 
-    # Build CLI args for the requested preset
     args: list[str] = ["--preset", preset]
-    if preset != "smoke":
-        args += ["--no-upload"]  # worker syncs separately after training
+    # Avoid double uploads: let worker run one post-run sync.
+    if not bool(payload.get("allow_train_upload")):
+        args.append("--no-upload")
 
     job = QUEUE.add(command="train", args=args, preset=preset, note=note)
     return JSONResponse({
@@ -348,13 +390,7 @@ async def webhook_data(request: Request):
     """Run geoformer data (download SpaceNet-8 tiles)."""
     _verify_token(request)
     job = QUEUE.add(command="data", args=[], preset="gpu", note="dashboard data download")
-    return JSONResponse({
-        "ok": True,
-        "job_id": job.id,
-        "command": "data",
-        "status": job.status.value,
-        "message": f"Job {job.id} queued: geoformer data",
-    })
+    return JSONResponse({"ok": True, "job_id": job.id, "command": "data", "status": job.status.value})
 
 
 @app.post("/webhook/sync")
@@ -362,13 +398,7 @@ async def webhook_sync(request: Request):
     """Run geoformer sync (upload artifacts to Vercel Blob)."""
     _verify_token(request)
     job = QUEUE.add(command="sync", args=[], preset="gpu", note="dashboard artifact sync")
-    return JSONResponse({
-        "ok": True,
-        "job_id": job.id,
-        "command": "sync",
-        "status": job.status.value,
-        "message": f"Job {job.id} queued: geoformer sync",
-    })
+    return JSONResponse({"ok": True, "job_id": job.id, "command": "sync", "status": job.status.value})
 
 
 @app.post("/webhook/samples")
@@ -376,13 +406,7 @@ async def webhook_samples(request: Request):
     """Run geoformer samples (process pending sample uploads)."""
     _verify_token(request)
     job = QUEUE.add(command="samples", args=[], preset="gpu", note="dashboard sample processing")
-    return JSONResponse({
-        "ok": True,
-        "job_id": job.id,
-        "command": "samples",
-        "status": job.status.value,
-        "message": f"Job {job.id} queued: geoformer samples",
-    })
+    return JSONResponse({"ok": True, "job_id": job.id, "command": "samples", "status": job.status.value})
 
 
 @app.post("/webhook/doctor")
@@ -390,13 +414,7 @@ async def webhook_doctor(request: Request):
     """Run geoformer doctor --online."""
     _verify_token(request)
     job = QUEUE.add(command="doctor", args=["--online"], preset="gpu", note="dashboard doctor check")
-    return JSONResponse({
-        "ok": True,
-        "job_id": job.id,
-        "command": "doctor",
-        "status": job.status.value,
-        "message": f"Job {job.id} queued: geoformer doctor --online",
-    })
+    return JSONResponse({"ok": True, "job_id": job.id, "command": "doctor", "status": job.status.value})
 
 
 @app.post("/webhook/up")
@@ -411,14 +429,7 @@ async def webhook_up(request: Request):
     if preset not in {"gpu", "local", "smoke"}:
         preset = "gpu"
     job = QUEUE.add(command="up", args=["--preset", preset], preset=preset, note="dashboard full pipeline")
-    return JSONResponse({
-        "ok": True,
-        "job_id": job.id,
-        "command": "up",
-        "preset": preset,
-        "status": job.status.value,
-        "message": f"Job {job.id} queued: geoformer up --preset {preset}",
-    })
+    return JSONResponse({"ok": True, "job_id": job.id, "command": "up", "preset": preset, "status": job.status.value})
 
 
 @app.get("/jobs")
@@ -466,14 +477,13 @@ async def get_job(job_id: str):
 
 
 @app.post("/jobs/{job_id}/cancel")
-async def cancel_job(job_id: str):
-    _verify_token(request=None)  # no request object; token check via header below
+async def cancel_job(job_id: str, request: Request):
+    _verify_token(request)
     if not QUEUE.cancel(job_id):
         raise HTTPException(status_code=404, detail="job not found or not cancellable")
     return {"ok": True, "job_id": job_id}
 
 
-# Start poll-mode background task if requested
 @app.on_event("startup")
 async def _startup():
     mode = os.environ.get("GEOFORMER_WORKER_MODE", "webhook").lower()
@@ -481,20 +491,14 @@ async def _startup():
         asyncio.create_task(_poll_loop())
 
 
-# ---------------------------------------------------------------------------
-# CLI entry point
-# ---------------------------------------------------------------------------
-
 def main() -> int:
     import argparse
 
     parser = argparse.ArgumentParser(prog="geoformer worker")
-    parser.add_argument("--mode", choices=["webhook", "poll"], default="webhook",
-                        help="webhook: receive dashboard POSTs; poll: poll dashboard for tasks")
-    parser.add_argument("--host", default=WORKER_HOST, help="bind host")
-    parser.add_argument("--port", type=int, default=WORKER_PORT, help="bind port")
-    parser.add_argument("--interval", type=float, default=POLL_INTERVAL,
-                        help="poll interval seconds (poll mode only)")
+    parser.add_argument("--mode", choices=["webhook", "poll"], default="webhook")
+    parser.add_argument("--host", default=WORKER_HOST)
+    parser.add_argument("--port", type=int, default=WORKER_PORT)
+    parser.add_argument("--interval", type=float, default=POLL_INTERVAL)
     args = parser.parse_args()
 
     os.environ["GEOFORMER_WORKER_MODE"] = args.mode
@@ -504,10 +508,7 @@ def main() -> int:
     print(f"[worker] Repo: {BASE_DIR}")
     print(f"[worker] Python: {WORKER_PYTHON}")
     print(f"[worker] Dashboard: {DASHBOARD_URL}")
-    if WORKER_TOKEN:
-        print(f"[worker] Token auth: enabled")
-    else:
-        print(f"[worker] Token auth: disabled (set GEOFORMER_WORKER_TOKEN to require auth)")
+    print(f"[worker] Token auth: {'enabled' if (get_env('GEOFORMER_WORKER_TOKEN','') or WORKER_TOKEN) else 'disabled (set GEOFORMER_WORKER_TOKEN to require auth)'}")
     print(f"[worker] Webhook URL: http://{args.host}:{args.port}/webhook/train")
     print()
 

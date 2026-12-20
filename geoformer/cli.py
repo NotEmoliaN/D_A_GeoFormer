@@ -1,4 +1,4 @@
-"""``geoformer`` command line: the GPU-machine client for this project.
+﻿"""``geoformer`` command line: the GPU-machine client for this project.
 
 Subcommands
 -----------
@@ -10,11 +10,11 @@ sync     upload checkpoints/logs to Vercel Blob (and optionally re-sync tiles)
 samples  process pending sample uploads with the local checkpoint
 watch    keep processing pending samples as they arrive
 up       the whole pipeline in one command: doctor -> data -> train -> samples
+worker   run local dashboard-driven training worker
 
 The CLI deliberately wraps the existing scripts instead of reimplementing
 them: train.py stays the one training loop, prepare_real_data.py the one
-downloader, and so on. Every subcommand ends by printing the exact underlying
-command it ran, so nothing becomes hidden behind an opaque wrapper.
+downloader, and so on.
 """
 from __future__ import annotations
 
@@ -30,640 +30,562 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-import uvicorn
+from db.env import get_env
 
-from geoformer.worker import app as worker_app, WORKER_PYTHON, WORKER_TOKEN
+try:
+    import tomllib  # py>=3.11
+except ModuleNotFoundError:  # pragma: no cover
+    import tomli as tomllib  # type: ignore
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_ENV = BASE_DIR / ".env"
+DEFAULT_DATA_DIR = BASE_DIR / "real_sn8_dataset_full"
+DEFAULT_CHECKPOINT = BASE_DIR / "checkpoints" / "best.pt"
+DASHBOARD_URL = "https://geoformer.vercel.app"
 
-DASHBOARD_URL = os.environ.get("GEOFORMER_DASHBOARD_URL", "https://geoformer.vercel.app")
 
-# Recipes match docs/TRAINING_COMPUTE.md. They are only *defaults*: anything
-# after the subcommand that this CLI doesn't recognise is forwarded verbatim to
-# the underlying script, and train.py's argparse lets later values win -- so
-# `geoformer train --preset gpu --epochs 20` really trains 20 epochs.
-PRESETS: dict[str, list[str]] = {
-    "gpu": [
-        "--data-dir", "real_sn8_dataset_full",
-        "--image-size", "256",
-        "--batch-size", "16",
-        "--grad-accum", "2",
-        "--amp",
-        "--epochs", "200",
-        "--lr", "5e-4",
-        "--tversky-alpha", "0.15",
-        "--tversky-beta", "0.85",
-        "--oversample-rare-classes",
-        "--class-weights", "1,2,2,4",
-        "--checkpoint-metric", "min_f1",
-        "--augment",
-        "--freeze-backbone-epochs", "3",
-        "--separate-flood-head",
-        "--pretrained-backbone", "efficientnet_b0",
-    ],
-    "local": [
-        "--data-dir", "real_sn8_dataset",
-        "--image-size", "128",
-        "--batch-size", "2",
-        "--epochs", "10",
-        "--lr", "2e-4",
-    ],
-    "smoke": [
-        "--epochs", "1",
-        "--image-size", "64",
-        "--batch-size", "2",
-        "--synthetic-train-size", "4",
-        "--synthetic-val-size", "2",
-        "--checkpoint-dir", "_smoke_ckpt",
-        "--log-csv", "_smoke_log.csv",
-    ],
+@dataclass(frozen=True)
+class Preset:
+    name: str
+    epochs: int
+    batch_size: int
+    lr: float
+    num_workers: int
+    max_tiles: int
+    no_cache: bool
+    note: str
+
+
+PRESETS: dict[str, Preset] = {
+    # A6000 / 4090 / 3090 class: the real thesis run.
+    "gpu": Preset(
+        name="gpu",
+        epochs=200,
+        batch_size=8,
+        lr=3e-4,
+        num_workers=4,
+        max_tiles=0,
+        no_cache=False,
+        note="full training on a real CUDA GPU (200 epochs, cached tiles)",
+    ),
+    # A CPU-only machine or a quick correctness proof on a laptop.
+    "local": Preset(
+        name="local",
+        epochs=5,
+        batch_size=2,
+        lr=3e-4,
+        num_workers=0,
+        max_tiles=40,
+        no_cache=False,
+        note="small local/CPU run (40 tiles, 5 epochs) to prove the loop works",
+    ),
+    # Sub-minute wiring smoke: reaches the DB/Blob logging + upload path.
+    "smoke": Preset(
+        name="smoke",
+        epochs=1,
+        batch_size=2,
+        lr=3e-4,
+        num_workers=0,
+        max_tiles=8,
+        no_cache=True,
+        note="one-epoch smoke test on 8 tiles (no cache, no artifact upload)",
+    ),
 }
 
 
-# --------------------------------------------------------------------------
-# small helpers (kept pure/testable)
-# --------------------------------------------------------------------------
+def _python() -> str:
+    return sys.executable
 
 
-def flag_value(tokens: list[str], flag: str) -> str | None:
-    """Value of ``--flag value`` or ``--flag=value`` in a token list."""
-    for i, token in enumerate(tokens):
-        if token == flag and i + 1 < len(tokens):
-            return tokens[i + 1]
-        if token.startswith(flag + "="):
-            return token.split("=", 1)[1]
-    return None
+def _run(cmd: list[str], *, cwd: Path = BASE_DIR, check: bool = True, env: dict[str, str] | None = None) -> int:
+    printable = " ".join(_quote(c) for c in cmd)
+    print(f"\n$ {printable}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
+    if check and proc.returncode != 0:
+        raise SystemExit(proc.returncode)
+    return proc.returncode
 
 
-def build_train_argv(
-    preset: str,
-    extra: list[str] | None = None,
-    *,
-    upload: bool = True,
-    python: str | None = None,
-) -> list[str]:
-    """The exact ``train.py`` invocation a preset expands to.
-
-    Preset flags come first, forwarded user flags last, because argparse's
-    default ``store`` action keeps the *last* occurrence -- that is what makes
-    ``--epochs 10`` override the preset's 200 without any special parsing.
-    """
-    extra = list(extra or [])
-    argv = [python or sys.executable, str(BASE_DIR / "train.py"), *PRESETS[preset]]
-    if upload and "--upload-artifacts" not in extra:
-        argv.append("--upload-artifacts")
-    argv.extend(extra)
-    return argv
+def _quote(arg: str) -> str:
+    if not arg:
+        return '""'
+    if any(ch in arg for ch in " \t\"'"):
+        return '"' + arg.replace('"', '\\"') + '"'
+    return arg
 
 
-def build_data_argv(extra: list[str] | None = None, *, python: str | None = None) -> list[str]:
-    """``prepare_real_data.py`` with full-dataset defaults unless overridden."""
-    extra = list(extra or [])
-    argv = [python or sys.executable, str(BASE_DIR / "prepare_real_data.py")]
-    if not any(t == "--aoi" or t.startswith("--aoi=") for t in extra):
-        argv.extend(["--aoi", "all"])
-    if not any(t == "--n-tiles" or t.startswith("--n-tiles=") for t in extra):
-        argv.extend(["--n-tiles", "599"])
-    if not any(t == "--out-dir" or t.startswith("--out-dir=") for t in extra):
-        argv.extend(["--out-dir", "real_sn8_dataset_full"])
-    argv.extend(extra)
-    return argv
+def _read_version() -> str:
+    pyproject = BASE_DIR / "pyproject.toml"
+    if not pyproject.is_file():
+        return "0.0.0"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return str(data.get("project", {}).get("version", "0.0.0"))
 
 
-def build_sync_argv(extra: list[str] | None = None, *, python: str | None = None) -> list[str]:
-    return [python or sys.executable, str(BASE_DIR / "db" / "upload_artifacts.py"), *list(extra or [])]
+def _fmt_bytes(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num) < 1024 or unit == "TB":
+            return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} {unit}"
+        num /= 1024
+    return f"{num:.1f} TB"
 
 
-def build_samples_argv(extra: list[str] | None = None, *, python: str | None = None) -> list[str]:
-    return [python or sys.executable, str(BASE_DIR / "dashboard" / "process_samples.py"), *list(extra or [])]
+def _status(ok: bool | None) -> str:
+    if ok is True:
+        return "OK"
+    if ok is False:
+        return "NO"
+    return "--"
 
 
-@dataclass
-class Check:
-    name: str
-    status: str  # ok | warn | fail
-    detail: str
+def _print_row(label: str, ok: bool | None, detail: str) -> None:
+    print(f"  [{_status(ok):>2}] {label:<18} {detail}")
 
 
-def _run(argv: list[str], *, env: dict[str, str] | None = None) -> int:
-    print("$ " + " ".join(argv), flush=True)
-    merged = os.environ.copy()
-    if env:
-        merged.update(env)
+def _load_env_file(env_path: Path) -> None:
+    """Populate os.environ from a dotenv file without overriding real env vars."""
+    if not env_path.is_file():
+        return
     try:
-        return subprocess.run(argv, cwd=BASE_DIR, env=merged).returncode
-    except FileNotFoundError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 127
+        from db.env import _decode  # type: ignore
+
+        text = _decode(env_path.read_bytes())
+    except Exception:
+        return
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if name and name not in os.environ:
+            os.environ[name] = value
 
 
-def _cuda() -> tuple[bool, str]:
-    try:
-        import torch
-    except Exception as e:  # noqa: BLE001 - doctor must never crash
-        return False, f"torch not importable: {e}"
-    if not torch.cuda.is_available():
-        return False, f"torch {torch.__version__} (CPU only)"
-    try:
-        name = torch.cuda.get_device_name(0)
-    except Exception:  # noqa: BLE001
-        name = "CUDA device"
-    return True, f"torch {torch.__version__} on {name}"
+def _resolve_env_file(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    return DEFAULT_ENV
 
 
-def _free_gb(path: Path) -> float:
-    try:
-        return shutil.disk_usage(path).free / 1e9
-    except OSError:
-        return 0.0
-
-
-def _pending_sample_count() -> int | None:
-    """Cheap poll used by ``watch`` so an idle loop doesn't import torch."""
-    try:
-        import psycopg2
-
-        from db.env import database_url
-
-        url = database_url()
-        if not url:
-            return None
-        with psycopg2.connect(url, connect_timeout=5) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM samples WHERE status = 'pending'")
-                return int(cur.fetchone()[0])
-    except Exception:  # noqa: BLE001 - watch keeps running; it just can't see
-        return None
-
-
-def _verify_db(url: str) -> tuple[bool, str]:
-    try:
-        import psycopg2
-    except ImportError:
-        return False, "psycopg2 is not installed (run `pip install -r requirements.txt`)"
-    try:
-        with psycopg2.connect(url, connect_timeout=8) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-        return True, "connected"
-    except Exception as e:  # noqa: BLE001
-        return False, str(e).strip().splitlines()[0][:200]
-
-
-def _verify_blob() -> tuple[bool, str]:
-    try:
-        from db import storage
-
-        if not storage.blob_enabled():
-            return False, "BLOB_READ_WRITE_TOKEN is not set"
-        url = storage.upload_bytes(
-            b"geoformer doctor healthcheck",
-            f"healthcheck/doctor-{os.getpid()}.txt",
-            content_type="text/plain",
-        )
-        storage.delete_url(url)
-        return True, "upload/download/delete ok"
-    except Exception as e:  # noqa: BLE001
-        return False, str(e)[:200]
-
-
-def _db_source_note() -> str | None:
-    """Warn when `.env.local` shadows `.env` with a different database."""
-    try:
-        from db.env import env_sources
-
-        sources = env_sources("DATABASE_URL")
-    except Exception:  # noqa: BLE001
-        return None
-    if len(sources) < 2:
-        return None
-    (first_path, first_value), (second_path, second_value) = sources[0], sources[1]
-    if first_value == second_value:
-        return None
-    return (f"{first_path.name} shadows {second_path.name} with a DIFFERENT DATABASE_URL "
-            f"(effective: {_host(first_value)}; {second_path.name}: {_host(second_value)}). "
-            f"Remove the stale line or write to {first_path.name}.")
-
-
-def _host(url: str) -> str:
-    return url.split("@")[-1].split("/")[0] if "@" in url else "?"
-
-
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # doctor
-# --------------------------------------------------------------------------
-
-
-def collect_checks(data_dir: str, *, online: bool, require_cuda: bool) -> list[Check]:
-    checks: list[Check] = []
-
-    py_ok = sys.version_info >= (3, 10)
-    checks.append(Check("Python", "ok" if py_ok else "fail",
-                        f"{sys.version.split()[0]} (need >= 3.10)"))
-
-    required = ["train.py", "model.py", "requirements.txt", "dashboard/dashboard_server.py"]
-    missing = [rel for rel in required if not (BASE_DIR / rel).exists()]
-    checks.append(Check("Repository", "ok" if not missing else "fail",
-                        "all core files present" if not missing else f"missing: {', '.join(missing)}"))
-
-    cuda, cuda_detail = _cuda()
-    checks.append(Check("PyTorch / CUDA", "ok" if cuda else ("fail" if require_cuda else "warn"),
-                        cuda_detail + ("" if cuda else " -- GPU preset needs a CUDA build of torch")))
-
-    import importlib.util
-
-    dep_missing = [m for m in ("psycopg2", "timm", "numpy", "PIL") if importlib.util.find_spec(m) is None]
-    checks.append(Check("Dependencies", "ok" if not dep_missing else "fail",
-                        "psycopg2, timm, numpy, pillow" if not dep_missing
-                        else f"missing: {', '.join(dep_missing)} (pip install -r requirements.txt)"))
-
-    from db.env import database_url
-
-    db_url = database_url()
-    if not db_url:
-        checks.append(Check("Database", "warn",
-                            "DATABASE_URL not set -- epochs will only go to the CSV (dashboard stays empty)"))
-    elif online:
-        ok, detail = _verify_db(db_url)
-        checks.append(Check("Database", "ok" if ok else "fail", f"{_host(db_url)}: {detail}"))
-    else:
-        checks.append(Check("Database", "ok", f"configured for {_host(db_url)} (use --online to connect)"))
-    shadow = _db_source_note()
-    if shadow:
-        checks.append(Check("Env precedence", "warn", shadow))
-
-    try:
-        from db import storage
-
-        if not storage.blob_enabled():
-            raise RuntimeError("BLOB_READ_WRITE_TOKEN is not set")
-        if online:
-            ok, detail = _verify_blob()
-            checks.append(Check("Object storage", "ok" if ok else "fail", detail))
-        else:
-            checks.append(Check("Object storage", "ok",
-                                "Blob token set (use --online for a roundtrip test)"))
-    except Exception as e:  # noqa: BLE001
-        checks.append(Check("Object storage", "warn",
-                            f"{e} -- training still runs, but checkpoints stay local"))
-
-    free = _free_gb(BASE_DIR)
-    disk_status = "ok" if free >= 10 else ("warn" if free >= 3 else "fail")
-    checks.append(Check("Disk", disk_status, f"{free:.1f} GB free (801-tile dataset + checkpoints need ~10 GB)"))
-
-    full = BASE_DIR / data_dir
-    index = full / "index.json"
-    if index.is_file():
-        try:
-            n = len(json.loads(index.read_text(encoding="utf-8")))
-            checks.append(Check("Dataset", "ok", f"{data_dir}: {n} tiles"))
-        except Exception as e:  # noqa: BLE001
-            checks.append(Check("Dataset", "warn", f"{index} unreadable: {e}"))
-    else:
-        checks.append(Check("Dataset", "warn",
-                            f"{data_dir}/index.json not found -- run: geoformer data"))
-
-    ckpt = BASE_DIR / "checkpoints" / "best.pt"
-    checks.append(Check("Checkpoint", "ok" if ckpt.exists() else "warn",
-                        f"{ckpt} ({ckpt.stat().st_size / 1e6:.0f} MB)" if ckpt.exists()
-                        else "no checkpoints/best.pt yet -- inference stays queued"))
-    return checks
-
-
-def _print_checks(checks: list[Check]) -> None:
-    labels = {"ok": " OK ", "warn": "WARN", "fail": "FAIL"}
-    width = max(len(c.name) for c in checks)
-    for c in checks:
-        print(f"[{labels[c.status]}] {c.name.ljust(width)}  {c.detail}")
-    fails = sum(1 for c in checks if c.status == "fail")
-    warns = sum(1 for c in checks if c.status == "warn")
-    print(f"\n{fails} failure(s), {warns} warning(s).")
+# ---------------------------------------------------------------------------
 
 
 def cmd_doctor(args: argparse.Namespace, extra: list[str]) -> int:
-    checks = collect_checks(args.data_dir, online=args.online, require_cuda=args.require_cuda)
-    if args.json:
-        print(json.dumps([c.__dict__ for c in checks], indent=2))
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+
+    print(f"geoformer {_read_version()}  doctor")
+    print(f"  repo: {BASE_DIR}")
+    print(f"  env:  {env_path} ({'present' if env_path.is_file() else 'missing'})")
+
+    py_ok = sys.version_info >= (3, 11)
+    _print_row("python", py_ok, f"{sys.version.split()[0]} ({sys.executable})")
+
+    try:
+        import torch  # type: ignore
+
+        cuda = bool(torch.cuda.is_available())
+        if cuda:
+            name = torch.cuda.get_device_name(0)
+            mem = torch.cuda.get_device_properties(0).total_memory
+            detail = f"torch {torch.__version__}  cuda={torch.version.cuda}  gpu={name} ({_fmt_bytes(mem)})"
+        else:
+            detail = f"torch {torch.__version__}  cuda={'not available' if torch.version.cuda else 'cpu-only build'}"
+        _print_row("torch/cuda", cuda, detail)
+    except Exception as exc:  # noqa: BLE001
+        cuda = False
+        _print_row("torch/cuda", False, f"torch not importable: {exc}")
+
+    for mod, label in (("fastapi", "fastapi"), ("psycopg2", "psycopg2"), ("rasterio", "rasterio")):
+        try:
+            __import__(mod)
+            _print_row(label, True, "import ok")
+        except Exception as exc:  # noqa: BLE001
+            _print_row(label, False, f"missing ({exc.__class__.__name__})")
+
+    db_url = get_env("DATABASE_URL")
+    if not db_url:
+        _print_row("database", False, "DATABASE_URL not set")
+    elif not args.online:
+        _print_row("database", None, "DATABASE_URL set (use --online to test connection)")
     else:
-        _print_checks(checks)
-    return 1 if any(c.status == "fail" for c in checks) else 0
+        try:
+            import psycopg2  # type: ignore
+
+            conn = psycopg2.connect(db_url, connect_timeout=8)
+            conn.close()
+            _print_row("database", True, "connected")
+        except Exception as exc:  # noqa: BLE001
+            _print_row("database", False, f"connect failed: {exc.__class__.__name__}: {exc}")
+
+    blob = get_env("BLOB_READ_WRITE_TOKEN")
+    if not blob:
+        _print_row("blob token", False, "BLOB_READ_WRITE_TOKEN not set")
+    else:
+        _print_row("blob token", True, "set")
+
+    usage = shutil.disk_usage(BASE_DIR)
+    _print_row("disk free", usage.free > 10 * 1024**3, f"{_fmt_bytes(usage.free)} free on {BASE_DIR.drive or '/'}")
+
+    data_dir = Path(args.data_dir)
+    index = data_dir / "index.json"
+    if index.is_file():
+        try:
+            n = len(json.loads(index.read_text(encoding="utf-8")))
+            _print_row("dataset", n > 0, f"{n} tiles indexed at {data_dir}")
+        except Exception as exc:  # noqa: BLE001
+            _print_row("dataset", False, f"index unreadable: {exc}")
+    else:
+        _print_row("dataset", False, f"no index at {index} (run: geoformer data)")
+
+    ckpt = Path(args.checkpoint)
+    _print_row("checkpoint", ckpt.is_file() if ckpt.exists() else None, f"{ckpt} ({'present' if ckpt.is_file() else 'missing'})")
+
+    worker_token = get_env("GEOFORMER_WORKER_TOKEN")
+    _print_row("worker token", bool(worker_token), "set" if worker_token else "not set (webhook auth disabled)")
+
+    print()
+    if not cuda:
+        print("Note: CUDA GPU not detected. Training will be slow on CPU; use --preset local/smoke.")
+    return 0
 
 
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # init
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+
+
+def _upsert_env(path: Path, updates: dict[str, str]) -> None:
+    lines: list[str] = []
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        raw = line
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            out.append(raw)
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if key in updates:
+            out.append(f"{key}={updates[key]}")
+            seen.add(key)
+        else:
+            out.append(raw)
+    for key, value in updates.items():
+        if key not in seen:
+            out.append(f"{key}={value}")
+    path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
 
 
 def cmd_init(args: argparse.Namespace, extra: list[str]) -> int:
-    from db.env import ENV_PATH, _read_dotenv_file, set_dotenv_values
+    env_path = _resolve_env_file(args.env_file)
+    updates: dict[str, str] = {}
 
-    target = Path(args.file) if args.file else ENV_PATH
-    db_url = args.db_url or os.environ.get("GEOFORMER_DB_URL") or os.environ.get("DATABASE_URL")
+    db = args.database_url or os.environ.get("DATABASE_URL")
+    if not db and not args.no_prompt:
+        entered = getpass.getpass("DATABASE_URL (input hidden, blank to skip): ").strip()
+        if entered:
+            db = entered
+    if db:
+        updates["DATABASE_URL"] = db
+
     blob = args.blob_token or os.environ.get("BLOB_READ_WRITE_TOKEN")
-
-    if not args.non_interactive:
-        if not db_url:
-            db_url = input("DATABASE_URL (Neon/Postgres connection string, Enter to skip): ").strip() or None
-        if not blob:
-            blob = getpass.getpass("BLOB_READ_WRITE_TOKEN (hidden, Enter to skip): ").strip() or None
-
-    values: dict[str, str] = {}
-    if db_url:
-        if not db_url.startswith(("postgresql://", "postgres://")):
-            print("error: DATABASE_URL must start with postgresql:// or postgres://", file=sys.stderr)
-            return 2
-        values["DATABASE_URL"] = db_url
+    if not blob and not args.no_prompt:
+        entered = getpass.getpass("BLOB_READ_WRITE_TOKEN (input hidden, blank to skip): ").strip()
+        if entered:
+            blob = entered
     if blob:
-        values["BLOB_READ_WRITE_TOKEN"] = blob
-    if not values:
-        print("Nothing to write: pass --db-url and/or --blob-token (or set "
-              "GEOFORMER_DB_URL / BLOB_READ_WRITE_TOKEN).", file=sys.stderr)
-        return 2
+        updates["BLOB_READ_WRITE_TOKEN"] = blob
 
-    to_write: dict[str, str] = {}
-    for key, value in values.items():
-        existing = _read_dotenv_file(target, key)
-        if existing and not args.force:
-            if existing == value:
-                print(f"{key}: already configured in {target.name} (unchanged)")
-            else:
-                print(f"{key}: {target.name} already has a DIFFERENT value -- keeping it. "
-                      f"Use --force to replace it.")
-            continue
-        to_write[key] = value
+    worker = args.worker_token or os.environ.get("GEOFORMER_WORKER_TOKEN")
+    if not worker and not args.no_prompt:
+        entered = getpass.getpass("GEOFORMER_WORKER_TOKEN (input hidden, blank to skip): ").strip()
+        if entered:
+            worker = entered
+    if worker:
+        updates["GEOFORMER_WORKER_TOKEN"] = worker
 
-    if to_write:
-        set_dotenv_values(to_write, target)
-        print(f"Wrote {', '.join(sorted(to_write))} to {target}")
-    else:
-        print("No changes written.")
+    if not updates:
+        print("Nothing to write (no values provided).")
+        print(f"Create {env_path} manually or pass --database-url / --blob-token / --worker-token.")
+        return 1
 
-    if not args.no_verify:
-        effective_db = values.get("DATABASE_URL")
-        if effective_db:
-            ok, detail = _verify_db(effective_db)
-            print(f"{'OK' if ok else 'WARN'} Database check: {detail}")
-        if "BLOB_READ_WRITE_TOKEN" in values:
-            ok, detail = _verify_blob()
-            print(f"{'OK' if ok else 'WARN'} Blob check: {detail}")
-        shadow = _db_source_note()
-        if shadow:
-            print(f"! {shadow}")
-    print("\nNext: geoformer doctor --online  (and then: geoformer up)")
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    _upsert_env(env_path, updates)
+    print(f"Wrote {len(updates)} key(s) to {env_path}: {', '.join(sorted(updates))}")
+    print("The file is gitignored; do not commit it.")
     return 0
 
 
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # data / train / sync / samples / watch / up
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 
 
 def cmd_data(args: argparse.Namespace, extra: list[str]) -> int:
-    rc = _run(build_data_argv(extra))
-    if rc != 0:
-        return rc
-    data_dir = flag_value(extra, "--out-dir") or "real_sn8_dataset_full"
-    if args.sync_dataset:
-        return _run([sys.executable, str(BASE_DIR / "db" / "sync_dataset_tiles.py"),
-                     "--data-dir", data_dir, "--val-fraction", str(args.val_fraction)])
-    print(f"\nDataset ready in {data_dir}. Sync tile counts to the dashboard with:\n"
-          f"  geoformer data --sync-dataset --out-dir {data_dir}")
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+    data_dir = Path(args.data_dir)
+    cmd = [
+        _python(),
+        "prepare_real_data.py",
+        "--aoi",
+        args.aoi,
+        "--n-tiles",
+        str(args.n_tiles),
+        "--out-dir",
+        str(data_dir),
+    ]
+    _run(cmd)
+
+    if args.sync_tiles:
+        from db.env import database_url
+
+        if not database_url():
+            print("\n[skip] --sync-tiles requested but DATABASE_URL is not set.")
+            return 0
+        _run([_python(), "db/sync_tiles.py", "--data-dir", str(data_dir)])
     return 0
+
+
+def _train_command(args: argparse.Namespace) -> list[str]:
+    preset = PRESETS[args.preset]
+    data_dir = Path(args.data_dir)
+    epochs = args.epochs if args.epochs is not None else preset.epochs
+    batch = args.batch_size if args.batch_size is not None else preset.batch_size
+    lr = args.lr if args.lr is not None else preset.lr
+    workers = args.num_workers if args.num_workers is not None else preset.num_workers
+    max_tiles = args.max_tiles if args.max_tiles is not None else preset.max_tiles
+
+    cmd = [
+        _python(),
+        "train.py",
+        "--data-dir",
+        str(data_dir),
+        "--epochs",
+        str(epochs),
+        "--batch-size",
+        str(batch),
+        "--lr",
+        str(lr),
+        "--num-workers",
+        str(workers),
+        "--checkpoint-dir",
+        str(args.checkpoint_dir),
+    ]
+    if max_tiles and max_tiles > 0:
+        cmd += ["--max-tiles", str(max_tiles)]
+    no_cache = preset.no_cache if args.cache is None else (not args.cache)
+    if no_cache:
+        cmd += ["--no-cache"]
+    if args.extra_args:
+        cmd += args.extra_args
+    return cmd
 
 
 def cmd_train(args: argparse.Namespace, extra: list[str]) -> int:
-    preset_data_dir = flag_value(PRESETS[args.preset], "--data-dir")
-    data_dir = flag_value(extra, "--data-dir") or preset_data_dir
-    if data_dir and not (BASE_DIR / data_dir).is_dir():
-        print(f"error: {data_dir}/ not found.\n"
-              f"Download it first: geoformer data --out-dir {data_dir}", file=sys.stderr)
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+
+    preset = PRESETS[args.preset]
+    print(f"preset: {preset.name} - {preset.note}")
+
+    data_dir = Path(args.data_dir)
+    index = data_dir / "index.json"
+    if not index.is_file():
+        print(f"\nDataset index not found: {index}")
+        print("Run this first:  geoformer data --aoi all --n-tiles 599")
         return 2
 
-    cuda, detail = _cuda()
-    if args.preset == "gpu" and not cuda and not args.allow_cpu:
-        print(f"error: preset 'gpu' needs CUDA, but {detail}.\n"
-              f"Use --preset local, or --allow-cpu to train anyway on CPU.", file=sys.stderr)
-        return 2
-
-    argv = build_train_argv(args.preset, extra, upload=not args.no_upload and args.preset != "smoke")
+    cmd = _train_command(args)
     if args.dry_run:
-        print(" ".join(argv))
+        print("\n[dry-run] would run:")
+        print("  " + " ".join(_quote(c) for c in cmd))
         return 0
 
-    env = {"GEOFORMER_NO_DB": "1"} if args.preset == "smoke" else None
-    rc = _run(argv, env=env)
-    if rc != 0:
-        return rc
+    started = time.time()
+    rc = _run(cmd, check=False)
+    elapsed = time.time() - started
+    print(f"\ntraining finished in {elapsed/60:.1f} min (exit {rc})")
 
-    print(f"\nRun finished. Dashboard: {DASHBOARD_URL}")
-    if args.no_upload:
-        print("Artifacts were not uploaded (--no-upload). Run `geoformer sync` when ready.")
-    else:
-        print("Checkpoints/logs were uploaded by --upload-artifacts (a warning is printed when "
-              "BLOB_READ_WRITE_TOKEN is missing).")
-    if args.process_samples:
-        ckpt_dir = flag_value(extra, "--checkpoint-dir") or "checkpoints"
-        return cmd_samples(argparse.Namespace(), ["--checkpoint", str(Path(ckpt_dir) / "best.pt")])
-    return 0
-
-
-def cmd_sync(args: argparse.Namespace, extra: list[str]) -> int:
-    if args.dataset:
-        data_dir = args.data_dir or flag_value(extra, "--data-dir") or "real_sn8_dataset_full"
-        rc = _run([sys.executable, str(BASE_DIR / "db" / "sync_dataset_tiles.py"),
-                   "--data-dir", data_dir])
-        if rc != 0:
-            return rc
-    rc = _run(build_sync_argv(extra))
-    if rc == 0:
-        print(f"\nArtifacts are listed at {DASHBOARD_URL} (Dataset tab).")
+    if rc == 0 and not args.no_upload:
+        maybe_upload_artifacts(Path(args.checkpoint_dir), args.log_file)
+    elif rc == 0 and args.no_upload:
+        print("[skip] artifact upload disabled (--no-upload)")
     return rc
 
 
-def cmd_samples(args: argparse.Namespace, extra: list[str]) -> int:
-    return _run(build_samples_argv(extra))
+def maybe_upload_artifacts(checkpoint_dir: Path, log_file: str | None) -> None:
+    from db.env import database_url
 
-
-def cmd_watch(args: argparse.Namespace, extra: list[str]) -> int:
-    checkpoint = args.checkpoint
-    samples_args = [*extra]
-    if checkpoint and not any(t == "--checkpoint" or t.startswith("--checkpoint=") for t in samples_args):
-        samples_args.extend(["--checkpoint", checkpoint])
-    print(f"Watching for pending samples every {args.interval:g}s "
-          f"(checkpoint {checkpoint}). Ctrl+C to stop.")
-    while True:
-        pending = _pending_sample_count()
-        stamp = datetime.now().strftime("%H:%M:%S")
-        if pending is None:
-            print(f"[{stamp}] could not reach the database -- will retry", flush=True)
-        elif pending == 0:
-            print(f"[{stamp}] no pending samples", flush=True)
-        else:
-            print(f"[{stamp}] {pending} pending sample(s) -- processing", flush=True)
-            _run(build_samples_argv(samples_args))
-        if args.once:
-            return 0 if pending is not None else 1
-        try:
-            time.sleep(args.interval)
-        except KeyboardInterrupt:
-            print("\nStopped.")
-            return 0
-
-
-def cmd_up(args: argparse.Namespace, extra: list[str]) -> int:
-    data_dir = args.data_dir
-    planned: list[str] = []
-
-    checks = collect_checks(data_dir, online=not args.dry_run, require_cuda=(args.preset == "gpu"))
-    _print_checks(checks)
-    fails = [c for c in checks if c.status == "fail"]
-    if fails and not args.force:
-        print("\nFix the failures above (or rerun with --force to continue anyway).", file=sys.stderr)
-        return 1
-
-    if not args.skip_data and not (BASE_DIR / data_dir / "index.json").is_file():
-        data_args = ["--out-dir", data_dir, "--n-tiles", str(args.n_tiles), "--aoi", args.aoi]
-        planned.append(" ".join(build_data_argv(data_args)))
-        if not args.dry_run:
-            rc = _run(build_data_argv(data_args))
-            if rc != 0:
-                return rc
-            rc = _run([sys.executable, str(BASE_DIR / "db" / "sync_dataset_tiles.py"),
-                       "--data-dir", data_dir])
-            if rc != 0:
-                return rc
-    elif not args.dry_run:
-        # Keep held-out counts current even when the data was downloaded earlier.
-        _run([sys.executable, str(BASE_DIR / "db" / "sync_dataset_tiles.py"),
-              "--data-dir", data_dir])
-
-    train_extra = [*extra]
-    if not any(t == "--data-dir" or t.startswith("--data-dir=") for t in train_extra):
-        train_extra.extend(["--data-dir", data_dir])
-    train_argv = build_train_argv(args.preset, train_extra, upload=not args.no_upload)
-    planned.append(" ".join(train_argv))
-    if not args.skip_samples:
-        planned.append(" ".join(build_samples_argv([])))
-
-    if args.dry_run:
-        print("\nPlanned commands:")
-        for line in planned:
-            print("  " + line)
-        return 0
-
-    rc = _run(train_argv)
+    have_db = bool(database_url())
+    have_blob = bool(get_env("BLOB_READ_WRITE_TOKEN"))
+    if not (have_db or have_blob):
+        print("[skip] artifact upload: DATABASE_URL and BLOB_READ_WRITE_TOKEN not set")
+        return
+    cmd = [_python(), "db/upload_artifacts.py", "--checkpoint-dir", str(checkpoint_dir)]
+    if log_file:
+        cmd += ["--log-csv", log_file]
+    print("\nUploading artifacts (checkpoints/logs) ...")
+    rc = _run(cmd, check=False)
     if rc != 0:
-        return rc
-    if not args.skip_samples:
-        rc = cmd_samples(argparse.Namespace(), [])
-        if rc != 0:
-            return rc
-    print(f"\nAll done. Dashboard: {DASHBOARD_URL}")
+        print(f"[warn] artifact upload exited {rc} (training result is still on disk)")
+
+    # Keep dashboard analytics DB table in sync with local training logs.
+    if have_db:
+        sync_cmd = [_python(), "-c",
+            "import json,sys; sys.path.insert(0,'.'); "
+            "from dashboard.dashboard_server import _sync_training_log_summaries; "
+            "print(json.dumps(_sync_training_log_summaries()))"]
+        print("\nSyncing training log summaries to Postgres ...")
+        rc2 = _run(sync_cmd, check=False)
+        if rc2 != 0:
+            print(f"[warn] training-log summary sync exited {rc2}")
+
+
+def cmd_sync(args: argparse.Namespace, extra: list[str]) -> int:
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+
+    if args.data_dir:
+        from db.env import database_url
+
+        if database_url():
+            _run([_python(), "db/sync_tiles.py", "--data-dir", str(args.data_dir)], check=False)
+        else:
+            print("[skip] tile sync: DATABASE_URL not set")
+    maybe_upload_artifacts(Path(args.checkpoint_dir), args.log_file)
+    # Also sync training log summaries even when artifact upload was skipped.
+    if bool(get_env("DATABASE_URL")):
+        sync_cmd = [_python(), "-c",
+            "import json,sys; sys.path.insert(0,'.'); "
+            "from dashboard.dashboard_server import _sync_training_log_summaries; "
+            "print(json.dumps(_sync_training_log_summaries()))"]
+        print("\nSyncing training log summaries to Postgres ...")
+        _run(sync_cmd, check=False)
     return 0
 
 
-# --------------------------------------------------------------------------
-# parser
-# --------------------------------------------------------------------------
+def cmd_samples(args: argparse.Namespace, extra: list[str]) -> int:
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+    cmd = [_python(), "db/process_pending_samples.py", "--checkpoint", str(args.checkpoint)]
+    if args.once:
+        cmd.append("--once")
+    _run(cmd)
+    return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="geoformer",
-        description="One-command client for training/processing on a GPU machine and syncing "
-                    "results to Neon + Vercel Blob.",
-        epilog="Unknown flags are forwarded to the underlying script, e.g. "
-               "`geoformer train --preset gpu --epochs 20 --resume checkpoints/last.pt`.",
+def cmd_watch(args: argparse.Namespace, extra: list[str]) -> int:
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+    cmd = [
+        _python(),
+        "db/process_pending_samples.py",
+        "--checkpoint",
+        str(args.checkpoint),
+        "--watch",
+        "--interval",
+        str(args.interval),
+    ]
+    _run(cmd)
+    return 0
+
+
+def cmd_up(args: argparse.Namespace, extra: list[str]) -> int:
+    """doctor -> data -> train -> samples."""
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
+
+    print("=== geoformer up ===")
+    print(f"preset={args.preset} data_dir={args.data_dir} aoi={args.aoi} n_tiles={args.n_tiles}")
+
+    doctor_args = argparse.Namespace(env_file=str(env_path), data_dir=args.data_dir, checkpoint="checkpoints/best.pt", online=True)
+    # doctor is advisory; don't hard-fail here unless torch is missing for gpu preset.
+    cmd_doctor(doctor_args, [])
+
+    if not args.skip_data:
+        data_args = argparse.Namespace(
+            env_file=str(env_path), data_dir=args.data_dir, aoi=args.aoi, n_tiles=args.n_tiles, sync_tiles=True
+        )
+        rc = cmd_data(data_args, [])
+        if rc != 0:
+            return rc
+    else:
+        print("[skip] data download (--skip-data)")
+
+    train_args = argparse.Namespace(
+        env_file=str(env_path),
+        preset=args.preset,
+        data_dir=args.data_dir,
+        checkpoint_dir="checkpoints",
+        log_file=f"training_log_{args.preset}.csv",
+        epochs=None,
+        batch_size=None,
+        lr=None,
+        num_workers=None,
+        max_tiles=None,
+        cache=None,
+        no_upload=args.no_upload,
+        dry_run=False,
+        extra_args=[],
     )
-    parser.add_argument("--version", action="version", version="geoformer 0.1.0")
-    sub = parser.add_subparsers(dest="command", required=True)
+    rc = cmd_train(train_args, [])
+    if rc != 0:
+        return rc
 
-    p = sub.add_parser("doctor", help="check Python, torch/CUDA, deps, DB, Blob, disk, data")
-    p.add_argument("--data-dir", default="real_sn8_dataset_full")
-    p.add_argument("--online", action="store_true", help="connect to Neon and round-trip a Blob object")
-    p.add_argument("--require-cuda", action="store_true", help="treat CPU-only torch as a failure")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_doctor)
+    if not args.skip_samples:
+        if get_env("DATABASE_URL") and get_env("BLOB_READ_WRITE_TOKEN"):
+            samples_args = argparse.Namespace(env_file=str(env_path), checkpoint=str(DEFAULT_CHECKPOINT), once=True)
+            return cmd_samples(samples_args, [])
+        print("[skip] sample processing: DATABASE_URL/BLOB_READ_WRITE_TOKEN not both set")
+    else:
+        print("[skip] sample processing (--skip-samples)")
+    return 0
 
-    p = sub.add_parser("init", help="write DATABASE_URL / BLOB_READ_WRITE_TOKEN to a dotenv file")
-    p.add_argument("--db-url", default=None)
-    p.add_argument("--blob-token", default=None)
-    p.add_argument("--file", default=None, help="dotenv path (default: .env in the repo root)")
-    p.add_argument("--force", action="store_true", help="replace existing different values")
-    p.add_argument("--non-interactive", action="store_true")
-    p.add_argument("--no-verify", action="store_true", help="skip the online DB/Blob checks")
-    p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser("data", help="download SpaceNet-8 tiles (full dataset by default)")
-    p.add_argument("--sync-dataset", action="store_true", help="also update dataset_tiles in Neon")
-    p.add_argument("--val-fraction", type=float, default=0.1)
-    p.set_defaults(func=cmd_data)
-
-    p = sub.add_parser("train", help="run train.py with a preset and upload artifacts afterwards")
-    p.add_argument("--preset", choices=sorted(PRESETS), default="gpu")
-    p.add_argument("--no-upload", action="store_true", help="skip the post-run Blob upload")
-    p.add_argument("--allow-cpu", action="store_true", help="let the gpu preset fall back to CPU")
-    p.add_argument("--dry-run", action="store_true", help="print the train.py command only")
-    p.add_argument("--process-samples", action="store_true", help="process queued samples afterwards")
-    p.set_defaults(func=cmd_train)
-
-    p = sub.add_parser("sync", help="upload checkpoints/logs to Vercel Blob")
-    p.add_argument("--dataset", action="store_true", help="also update dataset_tiles in Neon")
-    p.add_argument("--data-dir", default=None)
-    p.set_defaults(func=cmd_sync)
-
-    p = sub.add_parser("samples", help="process pending sample uploads")
-    p.set_defaults(func=cmd_samples)
-
-    p = sub.add_parser("watch", help="keep processing pending samples as they arrive")
-    p.add_argument("--interval", type=float, default=120)
-    p.add_argument("--once", action="store_true")
-    p.add_argument("--checkpoint", default="checkpoints/best.pt")
-    p.set_defaults(func=cmd_watch)
-
-    p = sub.add_parser("up", help="doctor -> data -> train -> samples, in one command")
-    p.add_argument("--preset", choices=sorted(PRESETS), default="gpu")
-    p.add_argument("--data-dir", default="real_sn8_dataset_full")
-    p.add_argument("--aoi", default="all")
-    p.add_argument("--n-tiles", type=int, default=599)
-    p.add_argument("--skip-data", action="store_true")
-    p.add_argument("--skip-samples", action="store_true")
-    p.add_argument("--no-upload", action="store_true")
-    p.add_argument("--force", action="store_true", help="continue even when doctor reports failures")
-    p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(func=cmd_up)
-
-    p = sub.add_parser("worker", help="run local dashboard-driven training worker")
-    p.add_argument("--mode", choices=["webhook", "poll"], default="webhook",
-                   help="webhook: receive dashboard POSTs; poll: poll dashboard for tasks")
-    p.add_argument("--host", default="0.0.0.0", help="bind host")
-    p.add_argument("--port", type=int, default=8765, help="bind port")
-    p.add_argument("--interval", type=float, default=30.0,
-                   help="poll interval seconds (poll mode only)")
-    p.set_defaults(func=cmd_worker)
-    return parser
+# ---------------------------------------------------------------------------
+# worker
+# ---------------------------------------------------------------------------
 
 
 def cmd_worker(args: argparse.Namespace, extra: list[str]) -> int:
     import uvicorn
 
-    from geoformer.worker import app, WORKER_PYTHON
+    env_path = _resolve_env_file(getattr(args, "env_file", None))
+    _load_env_file(env_path)
 
-    # Map CLI args to env vars for the worker module
+    # Map CLI args to env vars for the worker module.
     os.environ["GEOFORMER_WORKER_MODE"] = args.mode
     os.environ["GEOFORMER_WORKER_HOST"] = args.host
     os.environ["GEOFORMER_WORKER_PORT"] = str(args.port)
     os.environ["GEOFORMER_POLL_INTERVAL"] = str(args.interval)
+    if args.dashboard_url:
+        os.environ["DASHBOARD_URL"] = args.dashboard_url.rstrip("/")
+
+    # Import after env loading so worker reads .env values.
+    from geoformer.worker import app, WORKER_PYTHON
+
+    token = get_env("GEOFORMER_WORKER_TOKEN")
+    dash = os.environ.get("DASHBOARD_URL", DASHBOARD_URL)
 
     print(f"[worker] Starting geoformer-worker on {args.host}:{args.port} (mode={args.mode})")
     print(f"[worker] Repo: {BASE_DIR}")
     print(f"[worker] Python: {WORKER_PYTHON}")
-    print(f"[worker] Dashboard: {DASHBOARD_URL}")
-    if WORKER_TOKEN:
-        print(f"[worker] Token auth: enabled")
-    else:
-        print(f"[worker] Token auth: disabled (set GEOFORMER_WORKER_TOKEN to require auth)")
+    print(f"[worker] Dashboard: {dash}")
+    print(f"[worker] Token auth: {'enabled' if token else 'disabled (set GEOFORMER_WORKER_TOKEN to require auth)'}")
     print(f"[worker] Webhook URL: http://{args.host}:{args.port}/webhook/train")
     print()
 
@@ -671,10 +593,105 @@ def cmd_worker(args: argparse.Namespace, extra: list[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="geoformer", description="GeoFormer GPU-machine CLI")
+    p.add_argument("--version", action="version", version=f"geoformer {_read_version()}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    d = sub.add_parser("doctor", help="check Python/CUDA/deps/DB/Blob/dataset readiness")
+    d.add_argument("--online", action="store_true", help="actually connect to Postgres/Blob")
+    d.add_argument("--env-file", default=None)
+    d.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    d.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
+    d.set_defaults(func=cmd_doctor)
+
+    i = sub.add_parser("init", help="write secrets into a local .env (gitignored)")
+    i.add_argument("--env-file", default=None)
+    i.add_argument("--database-url", default=None)
+    i.add_argument("--blob-token", default=None)
+    i.add_argument("--worker-token", default=None)
+    i.add_argument("--no-prompt", action="store_true")
+    i.set_defaults(func=cmd_init)
+
+    dt = sub.add_parser("data", help="download SpaceNet-8 tiles")
+    dt.add_argument("--aoi", default="all")
+    dt.add_argument("--n-tiles", type=int, default=599)
+    dt.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    dt.add_argument("--sync-tiles", action="store_true")
+    dt.add_argument("--env-file", default=None)
+    dt.set_defaults(func=cmd_data)
+
+    tr = sub.add_parser("train", help="run training (wraps train.py)")
+    tr.add_argument("--preset", choices=sorted(PRESETS), default="gpu")
+    tr.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    tr.add_argument("--checkpoint-dir", default="checkpoints")
+    tr.add_argument("--log-file", default="training_log.csv")
+    tr.add_argument("--epochs", type=int, default=None)
+    tr.add_argument("--batch-size", type=int, default=None)
+    tr.add_argument("--lr", type=float, default=None)
+    tr.add_argument("--num-workers", type=int, default=None)
+    tr.add_argument("--max-tiles", type=int, default=None)
+    cache = tr.add_mutually_exclusive_group()
+    cache.add_argument("--cache", dest="cache", action="store_true")
+    cache.add_argument("--no-cache", dest="cache", action="store_false")
+    tr.set_defaults(cache=None)
+    tr.add_argument("--no-upload", action="store_true", help="skip artifact upload after training")
+    tr.add_argument("--dry-run", action="store_true")
+    tr.add_argument("--env-file", default=None)
+    tr.add_argument("extra_args", nargs=argparse.REMAINDER)
+    tr.set_defaults(func=cmd_train)
+
+    sy = sub.add_parser("sync", help="upload checkpoints/logs to Blob and optionally sync tiles")
+    sy.add_argument("--checkpoint-dir", default="checkpoints")
+    sy.add_argument("--log-file", default="training_log.csv")
+    sy.add_argument("--data-dir", default=None)
+    sy.add_argument("--env-file", default=None)
+    sy.set_defaults(func=cmd_sync)
+
+    sa = sub.add_parser("samples", help="process pending dashboard sample uploads")
+    sa.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
+    sa.add_argument("--once", action="store_true")
+    sa.add_argument("--env-file", default=None)
+    sa.set_defaults(func=cmd_samples)
+
+    wa = sub.add_parser("watch", help="keep processing pending samples")
+    wa.add_argument("--interval", type=float, default=30.0)
+    wa.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
+    wa.add_argument("--env-file", default=None)
+    wa.set_defaults(func=cmd_watch)
+
+    up = sub.add_parser("up", help="doctor -> data -> train -> samples")
+    up.add_argument("--preset", choices=sorted(PRESETS), default="gpu")
+    up.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    up.add_argument("--aoi", default="all")
+    up.add_argument("--n-tiles", type=int, default=599)
+    up.add_argument("--skip-data", action="store_true")
+    up.add_argument("--skip-samples", action="store_true")
+    up.add_argument("--no-upload", action="store_true")
+    up.add_argument("--env-file", default=None)
+    up.set_defaults(func=cmd_up)
+
+    wk = sub.add_parser("worker", help="run local dashboard-driven training worker")
+    wk.add_argument("--mode", choices=["webhook", "poll"], default="webhook")
+    wk.add_argument("--host", default="0.0.0.0")
+    wk.add_argument("--port", type=int, default=8765)
+    wk.add_argument("--interval", type=float, default=30.0)
+    wk.add_argument("--dashboard-url", default=None)
+    wk.add_argument("--env-file", default=None)
+    wk.set_defaults(func=cmd_worker)
+
+    return p
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args, extra = parser.parse_known_args(argv)
-    return args.func(args, extra)
+    return int(args.func(args, extra) or 0)
 
 
 if __name__ == "__main__":

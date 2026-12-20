@@ -246,7 +246,8 @@ class ConfusionAccumulator:
 
 def build_dataloaders(args) -> tuple[DataLoader, DataLoader]:
     if args.data_dir:
-        full = SpaceNet8Dataset(args.data_dir, image_size=args.image_size)
+        ds_kwargs = dict(image_size=args.image_size, max_tiles=args.max_tiles, cache=not args.no_cache)
+        full = SpaceNet8Dataset(args.data_dir, **ds_kwargs)
         # BUG THIS FIXES: random_split's split depends on len(full) and index
         # order, both of which change every time real_sn8_dataset_full grows
         # (this exact project's dataset went 202 -> 352 -> 801 tiles across
@@ -260,9 +261,15 @@ def build_dataloaders(args) -> tuple[DataLoader, DataLoader]:
         # held-out numbers stop being comparable epoch to epoch. Sharing
         # one instance would mean either both splits augment or neither
         # does; this keeps them independently controlled.
-        train_source = SpaceNet8Dataset(args.data_dir, image_size=args.image_size, augment=args.augment,
-                                         copy_paste_prob=args.copy_paste_prob, mosaic_prob=args.mosaic_prob) \
-            if (args.augment or args.copy_paste_prob > 0 or args.mosaic_prob > 0) else full
+        train_source = SpaceNet8Dataset(
+            args.data_dir,
+            image_size=args.image_size,
+            augment=args.augment,
+            copy_paste_prob=args.copy_paste_prob,
+            mosaic_prob=args.mosaic_prob,
+            max_tiles=args.max_tiles,
+            cache=not args.no_cache,
+        ) if (args.augment or args.copy_paste_prob > 0 or args.mosaic_prob > 0) else full
         train_ds = torch.utils.data.Subset(train_source, train_idx)
         val_ds = torch.utils.data.Subset(full, val_idx)
 
@@ -301,6 +308,10 @@ def main():
     p.add_argument("--data-dir", type=str, default=None,
                     help="Path to a preprocessed SpaceNet-8 directory. Omit to run the "
                          "built-in synthetic pipeline-validation dataset instead.")
+    p.add_argument("--max-tiles", type=int, default=0,
+                    help="Real data only: cap the number of tiles loaded from the index (0 = all). Useful for smoke tests.")
+    p.add_argument("--no-cache", action="store_true",
+                    help="Real data only: disable in-RAM tile caching (lower memory, slower). Useful for smoke tests.")
     p.add_argument("--image-size", type=int, default=128)
     p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=4)

@@ -732,6 +732,17 @@
   <section id="tab-analytics" hidden>
     <div class="grid">
       <div class="card wide">
+        <div class="card-head"><h2>Training log comparison <span class="dim">all local CSV logs</span></h2><div style="display:flex;gap:10px;align-items:center"><span class="dim" id="trainingLogCompareStatus"></span><a id="neonConsoleLink" href="https://console.neon.tech/" target="_blank" rel="noopener" style="color:var(--text-faint);font-size:11px;text-decoration:none;border:1px solid var(--line);padding:6px 10px;border-radius:999px">Neon Console</a><button id="syncTrainingLogsBtn" type="button" style="background:transparent;color:var(--text-dim);border:1px solid var(--line-strong);padding:6px 10px;border-radius:999px;font:inherit;font-size:11px;cursor:pointer">Sync DB</button></div></div>
+        <p class="desc">Compares every <code>training_log*.csv</code> found on this machine, stores a summary row in Postgres (<code>training_log_summaries</code>), and marks the newest/best log. &ldquo;Best&rdquo; uses highest min(building,road,flooded) F1, then mean F1. Sync runs when Analytics loads.</p>
+        <div class="table-wrap">
+          <table id="trainingLogCompareTable">
+            <thead><tr><th>Log file</th><th>Epochs</th><th>Best min F1</th><th>Best mean F1</th><th>Best B/R/F</th><th>Latest B/R/F</th><th>Best val loss</th><th>Flags</th></tr></thead>
+            <tbody><tr><td colspan="8" style="font-family:var(--font-body);color:var(--text-faint)">Loading&hellip;</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card wide">
         <div class="card-head"><h2>Best F1 ever reached, per class, per run</h2></div>
         <p class="desc">The single highest F1 any epoch of a run reached for each class — not the final epoch, since a run's best result for a class often isn't its last (see the collapse table below). Bars run 0&ndash;1.</p>
         <div class="legend-row" style="margin:0 0 14px">
@@ -1516,15 +1527,76 @@ function initChartTooltip(canvasId, tooltipId) {
 
 /* ---------------- Analytics tab ---------------- */
 let analyticsRendered = false;
+async function renderTrainingLogComparison() {
+  const status = document.getElementById('trainingLogCompareStatus');
+  const tbody = document.querySelector('#trainingLogCompareTable tbody');
+  try {
+    if (status) status.textContent = 'syncing…';
+    const data = await fetchJSON('/api/analytics/training-logs');
+    const rows = data.rows || [];
+    if (status) status.textContent = `${rows.length} log(s)${data.best_log_name ? ` · best: ${data.best_log_name}` : ''}`;
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="font-family:var(--font-body);color:var(--text-faint)">No training_log*.csv files found.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => {
+      const b = [r.best_building_f1, r.best_road_f1, r.best_flooded_f1].map(v => v == null ? 'n/a' : Number(v).toFixed(3)).join(' / ');
+      const l = [r.latest_building_f1, r.latest_road_f1, r.latest_flooded_f1].map(v => v == null ? 'n/a' : Number(v).toFixed(3)).join(' / ');
+      const flags = [r.is_best ? '<span class="pill ok">best</span>' : '', r.is_newest ? '<span class="pill live">newest</span>' : ''].filter(Boolean).join(' ');
+      const minf = r.best_min_f1 == null ? '&mdash;' : Number(r.best_min_f1).toFixed(4);
+      const meanf = r.best_mean_f1 == null ? '&mdash;' : Number(r.best_mean_f1).toFixed(4);
+      const loss = r.best_val_loss == null ? '&mdash;' : Number(r.best_val_loss).toFixed(4);
+      return `<tr>
+        <td title="${esc(r.source_path || '')}">${esc(r.log_name || '')}</td>
+        <td>${r.epochs ?? '&mdash;'}</td>
+        <td>${minf}</td>
+        <td>${meanf}</td>
+        <td>${b}</td>
+        <td>${l}</td>
+        <td>${loss}</td>
+        <td>${flags || '<span style="color:var(--text-faint)">—</span>'}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    if (status) status.textContent = 'unavailable';
+    tbody.innerHTML = `<tr><td colspan="8" style="font-family:var(--font-body);color:var(--accent-rose)">Could not load training log comparison: ${esc(String(e.message || e))}</td></tr>`;
+  }
+}
+
 async function renderAnalytics() {
-  if (analyticsRendered || !runsData.length) return;
+  if (analyticsRendered) return;
   analyticsRendered = true;
+  renderTrainingLogComparison(); // DB-backed CSV comparison (works even if no run rows loaded)
+  if (!runsData.length) {
+    const el = document.getElementById('runBarChart');
+    if (el) el.innerHTML = '<div class="note">No DB run epochs yet.</div>';
+    const tbody = document.querySelector('#collapseTable tbody');
+    if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="font-family:var(--font-body);color:var(--text-faint)">No runs yet.</td></tr>';
+    return;
+  }
   const runs = runsData.filter(r => r.n_epochs);
   document.getElementById('runBarChart').innerHTML = '<div class="note">Loading every run\'s epoch history&hellip;</div>';
   await Promise.all(runs.map(r => getEpochs(r.id)));  // fetched once here, cached for the rest of the session
   drawBarChart();
   renderCollapseTable();
 }
+
+document.getElementById('syncTrainingLogsBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('syncTrainingLogsBtn');
+  const status = document.getElementById('trainingLogCompareStatus');
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = 'syncing…';
+  try {
+    await fetchJSON('/api/analytics/training-logs/sync', { method: 'POST' });
+  } catch (e) {
+    // GET below will still show DB rows / error.
+    console.warn('training log sync failed', e);
+  } finally {
+    if (btn) btn.disabled = false;
+    analyticsRendered = false;
+    await renderAnalytics();
+  }
+});
 
 function drawBarChart() {
   // HTML/CSS bars, not canvas -- a grouped canvas bar chart with rotated

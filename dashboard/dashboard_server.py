@@ -26,6 +26,7 @@ VERCEL env var on every deployment) -- nothing to configure by hand.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -648,6 +649,231 @@ def list_artifacts():
         return JSONResponse(rows)
     finally:
         conn.close()
+
+
+def _safe_float(v):
+    try:
+        if v is None or v == "":
+            return None
+        return float(v)
+    except Exception:
+        return None
+
+
+def _safe_int(v):
+    try:
+        if v is None or v == "":
+            return None
+        return int(float(v))
+    except Exception:
+        return None
+
+
+def _training_log_files() -> list[Path]:
+    files = []
+    for p in sorted(BASE_DIR.glob("training_log*.csv")):
+        if p.is_file():
+            files.append(p)
+    ck = BASE_DIR / "checkpoints"
+    if ck.exists():
+        for p in sorted(ck.glob("**/training_log*.csv")):
+            if p.is_file() and p not in files:
+                files.append(p)
+    return files
+
+
+def _summarize_training_log(path: Path) -> dict | None:
+    rows = []
+    try:
+        with path.open(newline="", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                if row:
+                    rows.append(row)
+    except Exception:
+        return None
+    if not rows:
+        return None
+    def f1_triplet(row):
+        return (_safe_float(row.get("val_f1_building")), _safe_float(row.get("val_f1_road")), _safe_float(row.get("val_f1_flooded")))
+    best_val_loss = best_min_f1 = best_mean_f1 = best_b = best_r = best_f = None
+    for row in rows:
+        vl = _safe_float(row.get("val_loss"))
+        if vl is not None:
+            best_val_loss = vl if best_val_loss is None else min(best_val_loss, vl)
+        b, r, fl = f1_triplet(row)
+        vals = [v for v in (b, r, fl) if v is not None]
+        if not vals:
+            continue
+        min_f1, mean_f1 = min(vals), sum(vals)/len(vals)
+        if best_min_f1 is None or min_f1 > best_min_f1: best_min_f1 = min_f1
+        if best_mean_f1 is None or mean_f1 > best_mean_f1: best_mean_f1 = mean_f1
+        if b is not None: best_b = b if best_b is None else max(best_b, b)
+        if r is not None: best_r = r if best_r is None else max(best_r, r)
+        if fl is not None: best_f = fl if best_f is None else max(best_f, fl)
+    last = rows[-1]
+    lb, lr, lf = f1_triplet(last)
+    latest_vals = [v for v in (lb, lr, lf) if v is not None]
+    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    return {
+        "log_name": path.name,
+        "source_path": str(path.relative_to(BASE_DIR)).replace("\\", "/"),
+        "run_name": path.stem,
+        "model_type": "geoformer" if "baseline" not in path.name.lower() else "baseline",
+        "epochs": len(rows),
+        "best_val_loss": best_val_loss,
+        "best_min_f1": best_min_f1,
+        "best_mean_f1": best_mean_f1,
+        "best_building_f1": best_b,
+        "best_road_f1": best_r,
+        "best_flooded_f1": best_f,
+        "latest_epoch": _safe_int(last.get("epoch")),
+        "latest_val_loss": _safe_float(last.get("val_loss")),
+        "latest_building_f1": lb,
+        "latest_road_f1": lr,
+        "latest_flooded_f1": lf,
+        "latest_min_f1": min(latest_vals) if latest_vals else None,
+        "file_mtime": mtime,
+    }
+
+
+def _sync_training_log_summaries() -> dict:
+    summaries = [s for p in _training_log_files() if (s := _summarize_training_log(p))]
+    if not summaries:
+        return {"count": 0, "best_log_name": None, "newest_log_name": None, "synced": []}
+    newest = max(summaries, key=lambda s: (s.get("file_mtime") or datetime.min.replace(tzinfo=timezone.utc), s.get("latest_epoch") or -1))
+    def score(s):
+        return (s.get("best_min_f1") if s.get("best_min_f1") is not None else -1.0,
+                s.get("best_mean_f1") if s.get("best_mean_f1") is not None else -1.0,
+                -(s.get("best_val_loss") if s.get("best_val_loss") is not None else 1e9))
+    best = max(summaries, key=score)
+    for s in summaries:
+        s["is_newest"] = False
+        s["is_best"] = False
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS training_log_summaries (
+                id SERIAL PRIMARY KEY,
+                log_name TEXT UNIQUE NOT NULL,
+                source_path TEXT,
+                run_name TEXT,
+                model_type TEXT,
+                epochs INTEGER NOT NULL DEFAULT 0,
+                best_val_loss DOUBLE PRECISION,
+                best_min_f1 DOUBLE PRECISION,
+                best_mean_f1 DOUBLE PRECISION,
+                best_building_f1 DOUBLE PRECISION,
+                best_road_f1 DOUBLE PRECISION,
+                best_flooded_f1 DOUBLE PRECISION,
+                latest_epoch INTEGER,
+                latest_val_loss DOUBLE PRECISION,
+                latest_building_f1 DOUBLE PRECISION,
+                latest_road_f1 DOUBLE PRECISION,
+                latest_flooded_f1 DOUBLE PRECISION,
+                latest_min_f1 DOUBLE PRECISION,
+                is_newest BOOLEAN NOT NULL DEFAULT false,
+                is_best BOOLEAN NOT NULL DEFAULT false,
+                file_mtime TIMESTAMPTZ,
+                synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """)
+        for s in summaries:
+            cur.execute("""
+                INSERT INTO training_log_summaries (
+                    log_name, source_path, run_name, model_type, epochs,
+                    best_val_loss, best_min_f1, best_mean_f1, best_building_f1, best_road_f1, best_flooded_f1,
+                    latest_epoch, latest_val_loss, latest_building_f1, latest_road_f1, latest_flooded_f1, latest_min_f1,
+                    is_newest, is_best, file_mtime, synced_at
+                ) VALUES (
+                    %(log_name)s, %(source_path)s, %(run_name)s, %(model_type)s, %(epochs)s,
+                    %(best_val_loss)s, %(best_min_f1)s, %(best_mean_f1)s, %(best_building_f1)s, %(best_road_f1)s, %(best_flooded_f1)s,
+                    %(latest_epoch)s, %(latest_val_loss)s, %(latest_building_f1)s, %(latest_road_f1)s, %(latest_flooded_f1)s, %(latest_min_f1)s,
+                    %(is_newest)s, %(is_best)s, %(file_mtime)s, now()
+                )
+                ON CONFLICT (log_name) DO UPDATE SET
+                    source_path=EXCLUDED.source_path, run_name=EXCLUDED.run_name, model_type=EXCLUDED.model_type, epochs=EXCLUDED.epochs,
+                    best_val_loss=EXCLUDED.best_val_loss, best_min_f1=EXCLUDED.best_min_f1, best_mean_f1=EXCLUDED.best_mean_f1,
+                    best_building_f1=EXCLUDED.best_building_f1, best_road_f1=EXCLUDED.best_road_f1, best_flooded_f1=EXCLUDED.best_flooded_f1,
+                    latest_epoch=EXCLUDED.latest_epoch, latest_val_loss=EXCLUDED.latest_val_loss, latest_building_f1=EXCLUDED.latest_building_f1,
+                    latest_road_f1=EXCLUDED.latest_road_f1, latest_flooded_f1=EXCLUDED.latest_flooded_f1, latest_min_f1=EXCLUDED.latest_min_f1,
+                    file_mtime=EXCLUDED.file_mtime, synced_at=now()
+            """, s)
+        # Recompute flags across all rows in DB.
+        cur.execute("UPDATE training_log_summaries SET is_best=false, is_newest=false")
+        cur.execute("SELECT log_name, best_min_f1, best_mean_f1, best_val_loss, file_mtime, latest_epoch FROM training_log_summaries")
+        all_rows = [dict(r) for r in cur.fetchall()]
+        def _score(r):
+            return (r.get("best_min_f1") if r.get("best_min_f1") is not None else -1.0,
+                    r.get("best_mean_f1") if r.get("best_mean_f1") is not None else -1.0,
+                    -(r.get("best_val_loss") if r.get("best_val_loss") is not None else 1e9))
+        def _newest(r):
+            mt = r.get("file_mtime")
+            if mt is None:
+                mt = datetime.min.replace(tzinfo=timezone.utc)
+            return (mt, r.get("latest_epoch") or -1)
+        best_name = max(all_rows, key=_score)["log_name"] if all_rows else None
+        newest_name = max(all_rows, key=_newest)["log_name"] if all_rows else None
+        if best_name:
+            cur.execute("UPDATE training_log_summaries SET is_best=true WHERE log_name=%s", (best_name,))
+        if newest_name:
+            cur.execute("UPDATE training_log_summaries SET is_newest=true WHERE log_name=%s", (newest_name,))
+        conn.commit()
+        return {"count": len(summaries), "best_log_name": best_name, "newest_log_name": newest_name, "synced": [s["log_name"] for s in summaries]}
+
+    finally:
+        conn.close()
+
+
+@app.get("/api/analytics/training-logs")
+def training_log_summaries():
+    """Compare training_log*.csv files and persist summary rows to Postgres.
+
+    On machines with local CSV logs (GPU/worker machine), this syncs files -> DB.
+    On Vercel (no local logs), it serves the DB table populated by a local sync.
+    """
+    result = {"count": 0, "best_log_name": None, "newest_log_name": None, "synced": []}
+    try:
+        local = _training_log_files()
+        if local:
+            result = _sync_training_log_summaries()
+    except Exception as e:
+        # Don't fail the whole endpoint if local sync fails; still try DB read.
+        result = {"count": 0, "best_log_name": None, "newest_log_name": None, "synced": [], "sync_error": str(e)}
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        try:
+            cur.execute("SELECT * FROM training_log_summaries ORDER BY is_best DESC, is_newest DESC, file_mtime DESC NULLS LAST, log_name DESC")
+            rows = []
+            for r in cur.fetchall():
+                row = dict(r)
+                for k in ("file_mtime", "synced_at"):
+                    if row.get(k) is not None:
+                        row[k] = row[k].isoformat()
+                rows.append(row)
+        except Exception:
+            conn.rollback()
+            rows = []
+        # fill best/newest from DB rows when local sync didn't run
+        if rows and not result.get("best_log_name"):
+            best = next((r["log_name"] for r in rows if r.get("is_best")), None)
+            newest = next((r["log_name"] for r in rows if r.get("is_newest")), None)
+            result["best_log_name"] = best
+            result["newest_log_name"] = newest
+            result["count"] = len(rows)
+        return JSONResponse({**result, "rows": rows})
+    finally:
+        conn.close()
+
+
+@app.post("/api/analytics/training-logs/sync")
+def training_log_summaries_sync():
+    try:
+        result = _sync_training_log_summaries()
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    return JSONResponse({"ok": True, **result})
 
 
 def _dataset_roots() -> list[Path]:
